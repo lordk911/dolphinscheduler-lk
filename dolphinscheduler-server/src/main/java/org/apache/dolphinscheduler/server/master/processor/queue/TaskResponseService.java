@@ -44,6 +44,12 @@ import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.ListeningExecutorService;
 import com.google.common.util.concurrent.MoreExecutors;
 
+import org.apache.dolphinscheduler.common.enums.Event;
+import org.apache.dolphinscheduler.common.enums.ExecutionStatus;
+import org.apache.dolphinscheduler.dao.entity.TaskInstance;
+import org.apache.dolphinscheduler.remote.command.DBTaskResponseCommand;
+import io.netty.channel.Channel;
+
 /**
  * task manager
  */
@@ -172,6 +178,10 @@ public class TaskResponseService {
                             logger.error("submit task response persist queue error, task instance id:{},process instance id:{} ",
                                     taskResponseEvent.getTaskInstanceId(), taskResponseEvent.getProcessInstanceId());
                         }
+                    } else {
+                        // 新增逻辑：即使没有TaskResponsePersistThread，也要处理关键状态更新
+                        // 直接处理STOP等重要事件的状态更新
+                        handleOrphanedTaskResponse(taskResponseEvent);
                     }
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
@@ -181,6 +191,103 @@ public class TaskResponseService {
                 }
             }
             logger.info("StateEventResponseWorker stopped");
+        }
+
+        private void handleOrphanedTaskResponse(TaskResponseEvent taskResponseEvent) {
+            try {
+                Event event = taskResponseEvent.getEvent();
+                Channel channel = taskResponseEvent.getChannel();
+                int processInstanceId = taskResponseEvent.getProcessInstanceId();
+                int taskInstanceId = taskResponseEvent.getTaskInstanceId();
+
+                logger.warn("Handling orphaned task response - ProcessInstance: {}, TaskInstance: {}, Event: {}, State: {}", 
+                           processInstanceId, taskInstanceId, event, taskResponseEvent.getState());
+
+                TaskInstance taskInstance = processService.findTaskInstanceById(taskInstanceId);
+                boolean result = true;
+
+                // 直接处理关键的事件状态更新，绕过TaskResponsePersistThread
+                switch (event) {
+                    case RESULT:
+                        // 处理任务执行结果响应
+                        try {
+                            if (taskInstance != null) {
+                                result = processService.changeTaskState(taskInstance, taskResponseEvent.getState(),
+                                        taskResponseEvent.getEndTime(),
+                                        taskResponseEvent.getProcessId(),
+                                        taskResponseEvent.getAppIds(),
+                                        taskInstanceId,
+                                        taskResponseEvent.getVarPool()
+                                );
+                                logger.info("Orphaned RESULT event processed - TaskInstance: {}, Host: {}, " +
+                                           "OldState: {}, NewState: {}, Success: {}", 
+                                           taskInstance.getId(), taskInstance.getHost(), 
+                                           taskInstance.getState(), taskResponseEvent.getState(), result);
+                            } else {
+                                logger.warn("TaskInstance {} not found for orphaned RESULT event", taskInstanceId);
+                            }
+                            
+                            // 发送响应给Worker
+                            sendResponseToWorker(channel, result, taskInstanceId, taskInstance);
+                            
+                        } catch (Exception e) {
+                            logger.error("Error processing orphaned RESULT event for TaskInstance: {}", taskInstanceId, e);
+                            sendResponseToWorker(channel, false, taskInstanceId, taskInstance);
+                        }
+                        break;
+                        
+                    case ACK:
+                        // 处理任务确认响应
+                        try {
+                            if (taskInstance != null) {
+                                logger.info("Orphaned ACK event processed - TaskInstance: {}, Host: {}", 
+                                           taskInstance.getId(), taskInstance.getHost());
+                            }
+                            // ACK事件通常不需要状态更新，只需要确认收到
+                            sendResponseToWorker(channel, true, taskInstanceId, taskInstance);
+                        } catch (Exception e) {
+                            logger.error("Error processing orphaned ACK event for TaskInstance: {}", taskInstanceId, e);
+                            sendResponseToWorker(channel, false, taskInstanceId, taskInstance);
+                        }
+                        break;
+                        
+                    default:
+                        // 其他类型的事件记录并发送成功响应，避免Worker重试
+                        logger.warn("Received orphaned task response event - ProcessInstance: {}, TaskInstance: {}, " +
+                                   "Event: {}, State: {}", processInstanceId, taskInstanceId, event, taskResponseEvent.getState());
+                        sendResponseToWorker(channel, true, taskInstanceId, taskInstance);
+                        break;
+                }
+            } catch (Exception e) {
+                logger.error("Error handling orphaned task response - ProcessInstance: {}, TaskInstance: {}, Event: {}", 
+                            taskResponseEvent.getProcessInstanceId(), taskResponseEvent.getTaskInstanceId(), 
+                            taskResponseEvent.getEvent(), e);
+                // 即使出现异常，也尝试发送响应避免Worker重试
+                try {
+                    if (taskResponseEvent.getChannel() != null) {
+                        sendResponseToWorker(taskResponseEvent.getChannel(), false, 
+                                           taskResponseEvent.getTaskInstanceId(), null);
+                    }
+                } catch (Exception ex) {
+                    logger.error("Failed to send error response to worker", ex);
+                }
+            }
+        }
+
+        private void sendResponseToWorker(Channel channel, boolean success, int taskInstanceId, TaskInstance taskInstance) {
+            try {
+                if (channel != null) {
+                    ExecutionStatus status = success ? ExecutionStatus.SUCCESS : ExecutionStatus.FAILURE;
+                    DBTaskResponseCommand responseCommand = new DBTaskResponseCommand(status.getCode(), taskInstanceId);
+                    channel.writeAndFlush(responseCommand.convert2Command());
+                    
+                    String hostInfo = taskInstance != null ? taskInstance.getHost() : "unknown";
+                    logger.debug("Sent {} response to worker for TaskInstance: {}, Host: {}", 
+                               status, taskInstanceId, hostInfo);
+                }
+            } catch (Exception e) {
+                logger.error("Failed to send response to worker for TaskInstance: {}", taskInstanceId, e);
+            }
         }
     }
 
