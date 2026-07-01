@@ -186,6 +186,7 @@
         where process_definition_code=#{processDefinitionCode}
         <if test="startTime!=null and endTime != null ">
             and schedule_time <![CDATA[ >= ]]> #{startTime} and schedule_time <![CDATA[ <= ]]> #{endTime}
+            and end_time <![CDATA[ >= ]]> #{startTime}
         </if>
         order by end_time desc limit 1
     </select>
