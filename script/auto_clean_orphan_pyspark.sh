@@ -41,6 +41,7 @@ PROTECTED_PATTERNS=(
     "polkitd"
     "chronyd"
     "/usr/sbin/tuned"
+    "dayuzhishui.py"
 )
 
 log() {
