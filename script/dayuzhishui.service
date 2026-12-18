@@ -1,0 +1,17 @@
+[Unit]
+Description=YARN queue monitor (dayuzhishui)
+After=network.target
+
+[Service]
+Type=simple
+User=bigtop
+Group=bigtop
+WorkingDirectory=/home/bigtop
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/data/miniconda3/envs/spark-hub/bin/python3.8 /home/bigtop/dayuzhishui.py
+Restart=always
+RestartSec=10
+SyslogIdentifier=dayuzhishui
+
+[Install]
+WantedBy=multi-user.target
