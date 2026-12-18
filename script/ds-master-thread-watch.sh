@@ -10,8 +10,9 @@
 #        MasterSchedulerService.run / EventExecuteService.run / StateWheelExecuteThread.run
 #   2) master 日志/stdout 近 N 分钟是否出现 OutOfMemoryError / GC overhead
 #   3) EventExecuteService 心跳日志 "handle process instance" 是否长时间不再打印
+#   4) 本机存活的 master/worker 日志近期是否出现 checkResource 负载/内存门禁 WARN（master 停调度 / worker 心跳标异常）
 #
-# 设计为每台 master 本地各跑一份（watch 自己），用 cron 或 systemd timer 周期触发。
+# 设计为每台节点本地各跑一份（watch 自己），按本机存活进程自动识别 master / worker，用 cron 或 systemd timer 周期触发。
 #
 set -u
 umask 022
@@ -21,8 +22,12 @@ umask 022
 # ============================================================================
 DS_HOME="${DS_HOME:-/opt/soft/dolphinscheduler}"            # master 部署根目录
 PID_FILE="${PID_FILE:-$DS_HOME/pid/dolphinscheduler-master-server.pid}"
+WORKER_PID_FILE="${WORKER_PID_FILE:-$DS_HOME/pid/dolphinscheduler-worker-server.pid}"
 MASTER_LOG="${MASTER_LOG:-$DS_HOME/logs/dolphinscheduler-master.log}"
-OUT_GLOB="${OUT_GLOB:-$DS_HOME/logs/dolphinscheduler-master-server-*.out}"  # nohup stdout/stderr，JVM OOM 在这（注意 -server 与主机名后缀）
+WORKER_LOG="${WORKER_LOG:-$DS_HOME/logs/dolphinscheduler-worker.log}"
+OUT_GLOB_MASTER="${OUT_GLOB_MASTER:-$DS_HOME/logs/dolphinscheduler-master-server-*.out}"
+OUT_GLOB_WORKER="${OUT_GLOB_WORKER:-$DS_HOME/logs/dolphinscheduler-worker-server-*.out}"
+OUT_GLOB="${OUT_GLOB:-}"   # 留空则按角色自动选；测试可显式覆盖
 GC_LOG="${GC_LOG:-$DS_HOME/logs/gc.log}"                                    # -Xloggc 输出
 JAVA_HOME="${JAVA_HOME:-/usr/lib/jvm/java-8-openjdk}"       # jstack 所在 JDK
 MYSQL_CLIENT="${MYSQL_CLIENT:-mysql}"
@@ -30,6 +35,10 @@ MYSQL_CLIENT="${MYSQL_CLIENT:-mysql}"
 ALERT_GROUP_ID="${ALERT_GROUP_ID:-1}"        # 已确认 = 收重启邮件的那个组
 COOLDOWN_SEC="${COOLDOWN_SEC:-600}"          # 同类异常去重间隔，避免刷屏
 HEARTBEAT_STALE_SEC="${HEARTBEAT_STALE_SEC:-900}"  # handle process instance 心跳多久没动算异常
+LOAD_WARN_FRESH_SEC="${LOAD_WARN_FRESH_SEC:-180}"        # 高负载/低内存 WARN 多久内出现过算当前异常
+LOAD_WARN_COOLDOWN_SEC="${LOAD_WARN_COOLDOWN_SEC:-1800}" # 高负载告警去重间隔（秒）
+MASTER_LOG_TAIL_BYTES="${MASTER_LOG_TAIL_BYTES:-20971520}" # 只 tail master 日志尾部字节，避免大日志/快速轮转全量扫描
+STARTUP_GRACE_SEC="${STARTUP_GRACE_SEC:-180}"          # 进程刚启动的宽限期（秒），期间不判线程死亡/心跳停滞，避免重启瞬间误报
 
 STATE_DIR="${STATE_DIR:-/tmp/ds-watch}"
 mkdir -p "$STATE_DIR"
@@ -81,16 +90,26 @@ run_sql() {
 # 往 t_ds_alert 插一条待发告警
 send_alert() {
     local event="$1" level="$2" message="$3"
+    local alert_role="${4:-${ROLE:-master}}"
+    local alert_pid="?"
+    local alert_type="MASTER"
+    if [ "$alert_role" = "worker" ]; then
+        alert_type="WORKER"
+        [ -n "${WORKER_PID:-}" ] && alert_pid="$WORKER_PID"
+    else
+        [ -n "${MASTER_PID:-}" ] && alert_pid="$MASTER_PID"
+    fi
     local title="Master thread alert: $event"
+    [ "$alert_role" = "worker" ] && title="Worker alert: $event"
     # content 模仿 ServerAlertContent 的结构（JSON 数组），保证和"重启邮件"同一种渲染方式
     local content
-    content=$(printf '[{"type":"MASTER","host":"%s","event":"%s","warningLevel":"%s","message":"%s","pid":"%s","time":"%s"}]' \
-        "$HOSTNAME" "$event" "$level" "$message" "${MASTER_PID:-?}" "$(date '+%F %T')")
+    content=$(printf '[{"type":"%s","host":"%s","event":"%s","warningLevel":"%s","message":"%s","pid":"%s","time":"%s"}]' \
+        "$alert_type" "$HOSTNAME" "$event" "$level" "$message" "$alert_pid" "$(date '+%F %T')")
     local now
     now=$(date '+%Y-%m-%d %H:%M:%S')
     # 普通插入（不做 sendServerStopedAlert 那种 content 去重，靠本脚本冷却文件去重）
     local sql="INSERT INTO t_ds_alert(title, content, alert_status, log, alertgroup_id, create_time, update_time) \
-VALUES ('$title', '$content', 0, '$HOSTNAME master=$HOSTNAME pid=${MASTER_PID:-?}', $ALERT_GROUP_ID, '$now', '$now');"
+VALUES ('$title', '$content', 0, '$HOSTNAME role=$alert_role pid=$alert_pid', $ALERT_GROUP_ID, '$now', '$now');"
     if run_sql "$sql" >/dev/null; then
         log "ALERT SENT: $event / $message"
     else
@@ -101,13 +120,14 @@ VALUES ('$title', '$content', 0, '$HOSTNAME master=$HOSTNAME pid=${MASTER_PID:-?
 # 冷却：同类异常在 COOLDOWN_SEC 内只告警一次
 should_alert() {
     local event="$1"
+    local cooldown="${2:-$COOLDOWN_SEC}"
     local f="$STATE_DIR/$event.cooldown"
     if [ -f "$f" ]; then
         local last
         last=$(stat -c %Y "$f" 2>/dev/null || stat -f %m "$f" 2>/dev/null || echo 0)
         local now
         now=$(date +%s)
-        if [ $((now - last)) -lt "$COOLDOWN_SEC" ]; then
+        if [ $((now - last)) -lt "$cooldown" ]; then
             return 1   # 冷却中，不告警
         fi
     fi
@@ -119,13 +139,31 @@ should_alert() {
 # 检测项
 # ============================================================================
 check_pid() {
-    if [ ! -f "$PID_FILE" ]; then
-        log "WARN: pid 文件不存在 $PID_FILE，master 可能未部署在本机，退出"
-        exit 0
+    ROLE=""
+    SERVER_PID=""
+    MASTER_PID=""
+    WORKER_PID=""
+    local p
+    if [ -f "$PID_FILE" ]; then
+        p=$(cat "$PID_FILE" 2>/dev/null | tr -dc '0-9')
+        if [ -n "$p" ] && kill -0 "$p" 2>/dev/null; then
+            MASTER_PID="$p"
+        fi
     fi
-    MASTER_PID=$(cat "$PID_FILE" 2>/dev/null | tr -dc '0-9')
-    if [ -z "$MASTER_PID" ] || ! kill -0 "$MASTER_PID" 2>/dev/null; then
-        log "WARN: master 进程不存在 (pid=$MASTER_PID)，本机可能不是 master 或已停，退出"
+    if [ -f "$WORKER_PID_FILE" ]; then
+        p=$(cat "$WORKER_PID_FILE" 2>/dev/null | tr -dc '0-9')
+        if [ -n "$p" ] && kill -0 "$p" 2>/dev/null; then
+            WORKER_PID="$p"
+        fi
+    fi
+    if [ -n "$MASTER_PID" ]; then
+        ROLE="master"; SERVER_PID="$MASTER_PID"; WATCH_LOG="$MASTER_LOG"; SERVER_TYPE="MASTER"
+        [ -z "$OUT_GLOB" ] && OUT_GLOB="$OUT_GLOB_MASTER"
+    elif [ -n "$WORKER_PID" ]; then
+        ROLE="worker"; SERVER_PID="$WORKER_PID"; WATCH_LOG="$WORKER_LOG"; SERVER_TYPE="WORKER"
+        [ -z "$OUT_GLOB" ] && OUT_GLOB="$OUT_GLOB_WORKER"
+    else
+        log "WARN: 本机没有存活的 master/worker 进程 (master pid 文件 $PID_FILE, worker pid 文件 $WORKER_PID_FILE)，退出"
         exit 0
     fi
 }
@@ -162,7 +200,7 @@ check_oom() {
     local hit=""
     # 1) nohup stdout/stderr (.out) —— JVM 抛 OutOfMemoryError 在这里（stderr 被 2>&1 收进来）
     local f line
-    for f in $OUT_GLOB "$GC_LOG" "$MASTER_LOG"; do
+    for f in $OUT_GLOB "$GC_LOG" "$WATCH_LOG"; do
         [ -n "$f" ] || continue
         [ -f "$f" ] || continue
         line=$(grep -aiE "java\.lang\.OutOfMemoryError|GC overhead limit exceeded" "$f" 2>/dev/null | tail -n 1)
@@ -177,7 +215,7 @@ check_oom() {
             printf '%s' "$hit" > "$sig_file"
             log "CRITICAL: 检测到 OOM/GC 异常: $hit"
             if should_alert "OOM"; then
-                send_alert "OOM_DETECTED" "SERIOUS" "master 出现 OutOfMemoryError/GC 异常，疑似内存溢出杀线程: $hit"
+                send_alert "OOM_DETECTED" "SERIOUS" "${ROLE} 出现 OutOfMemoryError/GC 异常，疑似内存溢出杀线程: $hit"
             fi
         fi
     fi
@@ -205,16 +243,61 @@ check_heartbeat() {
     fi
 }
 
+check_load_for_role() {
+    local role="$1" logfile="$2"
+    [ -f "$logfile" ] || return
+    # OSUtils.checkResource/HeartBeat 拦截时会每秒打一条：
+    # "current cpu load average ... is too high or available memory ...G is too low, under max.cpuload.avg=... and reserved.memory=...G"
+    # 高负载时日志可能快速轮转，只 tail 文件尾部避免全量扫描
+    local hit_line ts last_epoch now diff detail event
+    hit_line=$(tail -c "$MASTER_LOG_TAIL_BYTES" "$logfile" 2>/dev/null \
+        | grep -a "current cpu load average" | grep -a "too high or available memory" | tail -n 1)
+    [ -z "$hit_line" ] && return
+    ts=$(echo "$hit_line" | grep -oE '[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}' | head -n1)
+    [ -z "$ts" ] && return
+    last_epoch=$(date -d "$ts" +%s 2>/dev/null || date -j -f "%Y-%m-%d %H:%M:%S" "$ts" +%s 2>/dev/null || echo 0)
+    now=$(date +%s)
+    diff=$((now - last_epoch))
+    if [ "$diff" -le "$LOAD_WARN_FRESH_SEC" ]; then
+        detail=$(echo "$hit_line" | sed -E 's/^.*\] - //' | cut -c1-260)
+        event="HIGH_LOAD_$(echo "$role" | tr 'a-z' 'A-Z')"
+        log "WARN: ${role} 负载/内存门禁拦截（最近 ${diff}s 内）: $detail"
+        if should_alert "$event" "$LOAD_WARN_COOLDOWN_SEC"; then
+            if [ "$role" = "worker" ]; then
+                send_alert "$event" "WARNING" "worker 高负载或可用内存不足，心跳已标为异常（master 暂停向该 worker 派发任务）：${detail}" "worker"
+            else
+                send_alert "$event" "WARNING" "master 高负载或可用内存不足，调度门禁已拦截新命令：${detail}；本 master 槽位的新流程/子流程命令会积压在 t_ds_command，直到系统指标低于阈值" "master"
+            fi
+        fi
+    fi
+}
+
+check_load() {
+    # 同机可能同时跑 master 和 worker（.29/.28）：各自按存活进程检查自己的日志。
+    # master 阈值已调到 200、worker 仍为 96，所以 96~200 之间的高负载主要靠 worker 日志告警。
+    [ -n "${MASTER_PID:-}" ] && check_load_for_role master "$MASTER_LOG"
+    [ -n "${WORKER_PID:-}" ] && check_load_for_role worker "$WORKER_LOG"
+}
+
 # ============================================================================
 # main
 # ============================================================================
 main() {
     check_pid
     load_db_config || { log "DB 配置加载失败，无法发告警，退出"; exit 1; }
-    log "watching master pid=$MASTER_PID host=$HOSTNAME db=$(db_display) group=$ALERT_GROUP_ID"
-    check_threads
+    log "watching $ROLE pid=$SERVER_PID host=$HOSTNAME db=$(db_display) group=$ALERT_GROUP_ID"
+    if [ "$ROLE" = "master" ]; then
+        local uptime_s=""
+        uptime_s=$(ps -o etimes= -p "$MASTER_PID" 2>/dev/null | tr -dc '0-9')
+        if [ -n "$uptime_s" ] && [ "$uptime_s" -lt "$STARTUP_GRACE_SEC" ]; then
+            log "master 进程启动仅 ${uptime_s}s（< ${STARTUP_GRACE_SEC}s），跳过线程/心跳检查"
+        else
+            check_threads
+            check_heartbeat
+        fi
+    fi
     check_oom
-    check_heartbeat
+    check_load
     log "check done"
 }
 
